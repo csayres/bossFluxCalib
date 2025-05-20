@@ -5,6 +5,7 @@ import pandas
 from astropy.table import Table
 import numpy
 import os
+import sys
 from parseConfSummary import parseConfSummary
 from coordio.transforms import FVCTransformAPO, FVCTransformLCO
 from coordio.defaults import calibration
@@ -23,18 +24,54 @@ import warnings
 warnings.filterwarnings("ignore", message="Warning! Coordinate far off telescope optical axis conversion may be bogus")
 
 # basepath = "/uufs/chpc.utah.edu/common/home/sdss50/sdsswork/bhm/boss/spectro/redux/v6_2_0/fields/112XXX/112361"
-basepath = "/uufs/chpc.utah.edu/common/home/sdss50/sdsswork/bhm/boss/spectro/redux/test/conor/dev/fields/112XXX/112361"
+# basepath = "/uufs/chpc.utah.edu/common/home/sdss50/sdsswork/bhm/boss/spectro/redux/test/conor/dev/fields/112XXX/112361"
 CENTTYPE = "flex"
 CORES = 25
 
 
-def bossStdFlux(filepath, minMJD=60510):
+def bossStdFlux(filepath, basepath):
+    spFrame = fits.open(filepath)
+    toks = filepath.strip(".fits.gz").split("-")
+    imgNumStr = toks[-1]
+    cam = toks[-2]
+    mjd = spFrame[0].header["MJD"]
+
+    stdsPath = basepath + "/coordio/stds_%s_%s_%s.csv"%(str(mjd), cam, imgNumStr)
+    if os.path.exists(stdsPath):
+        print("skipping std star stuff")
+        return
+
+
+    stds = Table(spFrame['PLUGMAP'].data)
+    stds = stds[["POSITIONERID", "HOLEID", "OBJTYPE", "CATALOGID", "SDSS_ID", "FIBERID", "ASSIGNED", "ON_TARGET", "VALID", "DECOLLIDED", "RACAT", "DECCAT", "PMRA", "PMDEC", "PARALLAX", "COORD_EPOCH"]].to_pandas()
+    stds = stds[stds.OBJTYPE=="SPECTROPHOTO_STD"]
+
+    stds["camera"] = cam
+    stds["bossExpNum"] = int(imgNumStr)
+    stds["configID"] = spFrame[0].header["CONFID"]
+    stds["designID"] = spFrame[0].header["DESIGNID"]
+    stds["fieldID"] = spFrame[0].header["FIELDID"]
+    stds["dateObs"] = spFrame[0].header["DATE-OBS"]
+    stds["bossExpTime"] = spFrame[0].header["EXPTIME"]
+    stds["MJD"] = mjd
+
+    stds.to_csv(stdsPath, index=False)
+
+
+def _bossStdFlux(filepath, basepath, minMJD=None):
     spFluxcalib = fits.open(filepath)
     toks = filepath.strip(".fits.gz").split("-")
     imgNumStr = toks[-1]
     cam = toks[-2]
 
+
     tt = Table(spFluxcalib['STDSTARS'].data)
+
+    stdsPath = basepath + "/coordio/stds_%s_%s_%s.csv"%(str(tt["MJD"][0]), cam, imgNumStr)
+    if os.path.exists(stdsPath):
+        print("skipping std star stuff")
+        return
+
     if minMJD is not None:
         _mjd = tt["MJD"][0]
         if _mjd < minMJD:
@@ -94,7 +131,7 @@ def bossStdFlux(filepath, minMJD=60510):
 
         # save cflux, modelflux, and wl info for each fiber
         _arr = numpy.array([cframewl, spflux, modelflux, cflux])
-        numpy.save("data/fiber_%i_%s_%i.npy"%(fid, cam, int(imgNumStr)), _arr)
+        # numpy.save("data/fiber_%i_%s_%i.npy"%(fid, cam, int(imgNumStr)), _arr)
 
 
     stds = tt[["CATALOGID", "SDSS_ID", "MJD", "FIBERID", "QGOOD", "MODEL", "SN_MEDIAN"]].to_pandas()
@@ -113,12 +150,16 @@ def bossStdFlux(filepath, minMJD=60510):
     pmap = Table(spCFrame["PLUGMAP"].data)[["POSITIONERID", "HOLEID", "FIBERID", "ASSIGNED", "ON_TARGET", "VALID", "DECOLLIDED", "RACAT", "DECCAT", "PMRA", "PMDEC", "PARALLAX", "COORD_EPOCH"]].to_pandas()
     stds = stds.merge(pmap, on="FIBERID")
 
-    stds.to_csv("data/stds_%s_%s_%s.csv"%(str(stds.MJD.iloc[0]), cam, imgNumStr), index=False)
+    stds.to_csv(stdsPath, index=False)
 
 
-def getGFAImgs(site="apo"):
+def getGFAImgs(basepath, site="apo"):
+    gfaPath = basepath + "/coordio/gfa_img_list.csv"
+    if os.path.exists(gfaPath):
+        print("skipping gfa stuff")
+        return
     # compile all boss measurements
-    globstr = glob.glob("data/stds_*.csv")
+    globstr = glob.glob(basepath + "/coordio/stds_*.csv")
     dfList = []
     for f in globstr:
         dfList.append(pandas.read_csv(f))
@@ -165,13 +206,18 @@ def getGFAImgs(site="apo"):
         "bossExpNum": _bossExpNum
     })
 
-    gimgDF.to_csv("data/gfa_img_list.csv")
+    gimgDF.to_csv(gfaPath, index=False)
     # import pdb; pdb.set_trace()
 
 
-def getFVCData():
+def getFVCData(basepath):
     # compile all boss measurements
-    globstr = glob.glob("data/stds_*.csv")
+    fvcPath = basepath + "/coordio/fvc_data.csv"
+    if os.path.exists(fvcPath):
+        print("skipping fvc stuff")
+        return
+
+    globstr = glob.glob(basepath + "/coordio/stds_*.csv")
     dfList = []
     for f in globstr:
         dfList.append(pandas.read_csv(f))
@@ -200,7 +246,7 @@ def getFVCData():
         dfList.append(ptm)
 
     ptm = pandas.concat(dfList)
-    ptm.to_csv("data/fvc_data.csv")
+    ptm.to_csv(fvcPath, index=False)
     # import pdb; pdb.set_trace()
 
 
@@ -294,17 +340,20 @@ def getGFAFiles(mjd, site="apo", imgNum=None):
     if imgNum is None:
         imgNumStr = ""
     else:
-        imgNumStr = "-" + str(imgNum).zfill(4)
+        imgNumStr = "-" + str(int(imgNum)).zfill(4)
 
     glbstr = "/uufs/chpc.utah.edu/common/home/sdss50/sdsswork/data/gcam/%s/%i/proc*%s.fits"%(site,mjd,imgNumStr)
 
     return glob.glob(glbstr)
 
 
-def reprocessGimgs(site="apo"):
+def reprocessGimgs(basepath, site="apo"):
+    gfaPath = basepath + "/coordio/gfa_img_data.csv"
+    if os.path.exists(gfaPath):
+        print("skipping gimg reproc")
+        return
 
-    gimgNums = pandas.read_csv("data/gfa_img_list.csv")
-    gimgNums.drop("Unnamed: 0", axis=1, inplace=True)
+    gimgNums = pandas.read_csv(basepath + "/coordio/gfa_img_list.csv")
     mjdImgNums = gimgNums[["mjd", "gfaImgNum"]].to_numpy()
 
     # drop camera column it's reduntant with gfaNum
@@ -318,6 +367,7 @@ def reprocessGimgs(site="apo"):
     p = Pool(CORES)
     fo = partial(procOneGFA, site=site)
     _dfList = p.map(fo, mjdImgNums)
+
     # remove None's
     dfList = [x for x in _dfList if x is not None]
 
@@ -327,7 +377,7 @@ def reprocessGimgs(site="apo"):
     # print("len dfGFA", len(dfGFA))
     dfGFA = dfGFA.merge(gimgNums, on=["mjd", "configID", "gfaImgNum"])
     # print("len dfGFA", len(dfGFA))
-    dfGFA.to_csv("data/gfa_img_data.csv")
+    dfGFA.to_csv(gfaPath, index=False)
 
 
 def procOneGFA(mjdImgNum, site):
@@ -436,9 +486,16 @@ def procOneGFA(mjdImgNum, site):
     return pandas.concat(dfList)
 
 
-def predWokPosOne(bossExpNum, site="apo"):
+
+def predWokPosOne(bossExpNum, basepath, site="apo"):
     print("processing boss exp", bossExpNum)
-    globstr = glob.glob("data/stds_*.csv")
+    srcPredPath = basepath + "/coordio/boss_source_predict_%i.csv"%bossExpNum
+    if os.path.exists(srcPredPath):
+        print("skipping wok predictions")
+        return
+
+
+    globstr = glob.glob(basepath + "/coordio/stds_*.csv")
     dfList = []
     for f in globstr:
         dfList.append(pandas.read_csv(f))
@@ -450,13 +507,12 @@ def predWokPosOne(bossExpNum, site="apo"):
     group1 = group1[group1.camera == "b1"]
     group1 = group1.drop("camera", axis=1)
 
-    gfaDF = pandas.read_csv("data/gfa_img_data.csv")
+    gfaDF = pandas.read_csv(basepath + "/coordio/gfa_img_data.csv")
     # just use gfa # 5 (its focus is closest to boss fibers at apo)
     gfaDF = gfaDF[gfaDF.gfaNum==5]
-    gfaDF.drop("Unnamed: 0", axis=1, inplace=True)
     _gfaDF = gfaDF[gfaDF.bossExpNum==bossExpNum]
 
-    fvcDF = pandas.read_csv("data/fvc_data.csv")
+    fvcDF = pandas.read_csv(basepath + "/coordio/fvc_data.csv")
     fvcDF = fvcDF[fvcDF.configID==group1.configID.iloc[0]]
 
 
@@ -543,13 +599,18 @@ def predWokPosOne(bossExpNum, site="apo"):
 
             dfList.append(temp)
 
+    # gfaExpNums = list(set(_gfaDF.gfaImgNum))
+    # fo = partial(predWokPosOneGFA, bossExpNum=bossExpNum, basepath=basepath, site=site)
+    # p = Pool(CORES)
+    # dfList = p.map(fo, gfaExpNums)
+
     df = pandas.concat(dfList)
-    df.to_csv("data/boss_source_predict_%i.csv"%bossExpNum)
+    df.to_csv(srcPredPath, index=False)
 
 
-def predWokPos(site="apo"):
+def predWokPos(basepath, site="apo"):
     # compile all boss measurements
-    globstr = glob.glob("data/stds_*.csv")
+    globstr = glob.glob(basepath + "/coordio/stds_*.csv")
     dfList = []
     for f in globstr:
         dfList.append(pandas.read_csv(f))
@@ -557,7 +618,7 @@ def predWokPos(site="apo"):
     stdDF = pandas.concat(dfList)
     bossExpNums = list(set(stdDF.bossExpNum))
 
-    fo = partial(predWokPosOne, site=site)
+    fo = partial(predWokPosOne, basepath=basepath, site=site)
 
     # for bossExpNum in bossExpNums:
     #     fo(bossExpNum)
@@ -566,16 +627,27 @@ def predWokPos(site="apo"):
     p.map(fo, bossExpNums)
 
 
-def alterSpFrames():
+def alterSpFrames(basepath):
 
     fileglob = glob.glob(basepath + "/spFrame*.fits.gz")
     for f in fileglob:
         ff = fits.open(f, memmap=False)
         bossExpNum = ff[0].header["EXPOSURE"]
-        csvpath = "data/boss_source_predict_%i.csv"%bossExpNum
+        csvpath = basepath + "/coordio/boss_source_predict_%i.csv"%bossExpNum
         if not os.path.exists(csvpath):
-            continue
             ff.close()
+            continue
+
+        cam = "r1"
+        if "b1" in f:
+            cam = "b1"
+        pngPath = basepath + "/coordio/exp_%i_%s.png"%(bossExpNum,cam)
+        if os.path.exists(pngPath):
+            ff.close()
+            continue
+
+
+
         df = pandas.read_csv(csvpath)
         spFrameFlux = ff[0].data #[fid-1][:4111]
         _, _spframewl = traceset2xy(TraceSet(ff[3].data))
@@ -622,27 +694,45 @@ def alterSpFrames():
         # plt.savefig("exp_%i_%s.png"%(bossExpNum,cam))
 
         # find the "median" guider exposure and just use that one
-        dfm = df[["gfaImgNum", "fluxFrac"]]
-        dfm = dfm.groupby("gfaImgNum").sum().reset_index()
-        dfm = dfm.sort_values("fluxFrac")
-        nImgs = len(dfm)
-        gfaImgNum = dfm.gfaImgNum.to_numpy()[nImgs//2]
-        df = df[df.gfaImgNum==gfaImgNum]
-        md = numpy.median(df.fluxFrac)
-        if md == 0:
-            print(f, "has median flux coor=0")
-            import pdb; pdb.set_trace()
-            continue
-        df["fluxFrac"] = df.fluxFrac / md
-        # make the median flux correction = 1
+        dfm = df[["gfaImgNum", "fluxFrac", "lambda_eff", "FIBERID", "offFlux", "bestFlux"]]
+        dfm = dfm.groupby(["FIBERID", "lambda_eff"]).sum().reset_index()
+        dfm["fluxFrac"] = dfm.offFlux / dfm.bestFlux
+
+        plt.figure(figsize=(8,8))
+        for n, g in dfm.groupby("FIBERID"):
+            plt.plot(g.lambda_eff, g.fluxFrac, '-k', alpha=0.5, lw=1)
+            # print("flux sum", numpy.sum(g.fluxFrac))
+        plt.savefig(pngPath)
+
+        plt.figure(figsize=(8,8))
+        for n, g in dfm.groupby("FIBERID"):
+            plt.plot(g.lambda_eff, g.offFlux, '-k', alpha=0.5, lw=1)
+            # print("flux sum", numpy.sum(g.fluxFrac))
+        plt.savefig(basepath + "/coordio/offFlux_%i_%s.png"%(bossExpNum,cam))
+
+        plt.figure(figsize=(8,8))
+        for n, g in dfm.groupby("FIBERID"):
+            plt.plot(g.lambda_eff, g.bestFlux, '-k', alpha=0.5, lw=1)
+            # print("flux sum", numpy.sum(g.fluxFrac))
+        plt.savefig(basepath + "/coordio/bestFlux_%i_%s.png"%(bossExpNum,cam))
+
+
+        plt.close("all")
 
 
         # plt.figure(figsize=(8,8))
-        for n, g in df.groupby("FIBERID"):
+        for n, g in dfm.groupby("FIBERID"):
 
             fflux = spFrameFlux[n-1]
             fwl = spframewl[n-1]
+
             gsub = g.sort_values("lambda_eff")
+
+            if numpy.sum(gsub.offFlux) == 0:
+                idx = numpy.argwhere(ff["PLUGMAP"].data["FIBERID"]==n)[0][0]
+                ff["PLUGMAP"].data["BADSTDMASK"][idx] = 1
+                continue
+
             cs = CubicSpline(gsub.lambda_eff.to_numpy(), gsub.fluxFrac.to_numpy())
 
             fluxFracInterp = cs(fwl)
@@ -651,11 +741,8 @@ def alterSpFrames():
             fflux = fflux / fluxFracInterp
             fflux = numpy.nan_to_num(fflux, posinf=0, neginf=0)
             # print("flux sum", numpy.sum(fflux))
-            if numpy.sum(fflux) > 0:
-                # import pdb; pdb.set_trace()
-                # only modify fibers with positive flux
-                spFrameFlux[n-1] = fflux
-                # plt.plot(fwl, fluxFracInterp, '-k', alpha=0.5, lw=1)
+            # note sum summed flux is negative sometimes?
+            spFrameFlux[n-1] = fflux
 
         # plt.savefig("interp_%i_%s.png"%(bossExpNum,cam))
         print("writing data")
@@ -665,24 +752,33 @@ def alterSpFrames():
 
 
 if __name__ == "__main__":
+
+    basepath = sys.argv[1]
+    print("begin processing", basepath)
     # import time; tstart=time.time()
+    if not os.path.exists(basepath + "/coordio"):
+        os.mkdir(basepath + "/coordio")
     # fileglob = glob.glob(basepath + "/spFluxcalib*.fits.gz")
 
-    # p = Pool(CORES)
-    # p.map(bossStdFlux, fileglob)
+    fileglob = glob.glob(basepath + "/spFrame*.fits.gz")
 
-    # # # for f in fileglob:
-    # # #     bossStdFlux(f)
+    p = Pool(CORES)
+    fo = partial(bossStdFlux, basepath=basepath)
+    p.map(fo, fileglob)
 
-    # # print("getting fvc data")
-    # getFVCData()
+    # for f in fileglob:
+    #     bossStdFlux(f, basepath)
+
+    # print("getting fvc data")
+    getFVCData(basepath=basepath)
     # # print("getting gcam data")
-    # getGFAImgs()
-    # reprocessGimgs()
-    # predWokPos()
+    getGFAImgs(basepath=basepath)
+    reprocessGimgs(basepath=basepath)
+    predWokPos(basepath=basepath)
     # print("full processing took", time.time()-tstart)
 
-    alterSpFrames()
+    alterSpFrames(basepath=basepath)
+    print("done processing", basepath)
 
 
 
